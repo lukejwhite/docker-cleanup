@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+"""docker-cleanup - reclaim disk space from Docker Desktop and Podman on macOS.
+
+Engine-agnostic: detects whichever of docker/podman is actually live and
+drives both. Dry-run by default; nothing is removed without --yes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+# ---------------------------------------------------------------- formatting
+
+_TTY = sys.stdout.isatty()
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _TTY else text
+
+
+def bold(t): return _c("1", t)
+def dim(t): return _c("2", t)
+def red(t): return _c("31", t)
+def green(t): return _c("32", t)
+def yellow(t): return _c("33", t)
+def blue(t): return _c("36", t)
+
+
+_UNITS = {
+    "b": 1, "kb": 10**3, "mb": 10**6, "gb": 10**9, "tb": 10**12,
+    "kib": 2**10, "mib": 2**20, "gib": 2**30, "tib": 2**40,
+}
+_SIZE_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([a-zA-Z]*)\s*$")
+
+
+def parse_size(value) -> int:
+    """Parse '1.234GB' / '0B' / '512kB' into bytes. Returns 0 on anything odd."""
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not value:
+        return 0
+    m = _SIZE_RE.match(str(value))
+    if not m:
+        return 0
+    num, unit = m.group(1), (m.group(2) or "b").lower()
+    return int(float(num) * _UNITS.get(unit, 1))
+
+
+def fmt_size(n: int) -> str:
+    if n <= 0:
+        return "0 B"
+    for unit, step in (("TB", 10**12), ("GB", 10**9), ("MB", 10**6), ("kB", 10**3)):
+        if n >= step:
+            return f"{n / step:.2f} {unit}"
+    return f"{n} B"
+
+
+def dir_size(path: Path) -> int:
+    """Actual on-disk bytes for a directory tree (sparse-file aware)."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path, onerror=lambda e: None):
+            for f in files:
+                try:
+                    total += os.lstat(os.path.join(root, f)).st_blocks * 512
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+# ------------------------------------------------------------------- running
+
+def run(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{' '.join(cmd)}: timed out after {timeout}s"
+
+
+# ------------------------------------------------------------------- engines
+
+@dataclass
+class Usage:
+    kind: str            # Images / Containers / Local Volumes / Build Cache
+    total: int = 0
+    active: int = 0
+    size: int = 0
+    reclaimable: int = 0
+
+
+@dataclass
+class Engine:
+    name: str            # "docker" | "podman"
+    binary: str
+    available: bool = False
+    detail: str = ""
+    usage: list[Usage] = field(default_factory=list)
+    estimate: dict[str, int] = field(default_factory=dict)
+    estimate_exact: bool = True
+
+    # -- discovery ---------------------------------------------------------
+    def probe(self) -> None:
+        if not self.binary:
+            self.detail = "not installed"
+            return
+        rc, out, err = run([self.binary, "info", "--format", "{{.ServerVersion}}"], timeout=25)
+        if rc == 0:
+            self.available = True
+            self.detail = f"engine {out.strip() or 'unknown'}"
+        else:
+            self.detail = _summarise_probe_error((err or out).strip())
+
+    # -- accounting --------------------------------------------------------
+    def load_usage(self) -> None:
+        if not self.available:
+            return
+        rc, out, _ = run([self.binary, "system", "df", "--format", "{{json .}}"], timeout=60)
+        rows = []
+        if rc == 0 and out.strip():
+            rows = _decode_df(out)
+        if not rows:
+            rc, out, _ = run([self.binary, "system", "df", "--format", "json"], timeout=60)
+            if rc == 0 and out.strip():
+                rows = _decode_df(out)
+        self.usage = [_row_to_usage(r) for r in rows if isinstance(r, dict)]
+
+    @property
+    def reclaimable(self) -> int:
+        return sum(u.reclaimable for u in self.usage)
+
+    def load_estimate(self, including_running: bool = False) -> None:
+        """Work out what a full clean would really free.
+
+        The engine's own `Reclaimable` column is unreliable - Docker will
+        happily report 64 B while holding 97 MB of removable images - so we
+        add up the per-item detail from `system df -v` instead.
+        """
+        if not self.available:
+            return
+        rc, out, _ = run([self.binary, "system", "df", "-v", "--format", "json"], timeout=60)
+        if rc != 0 or not out.strip():
+            return
+        try:
+            data = json.loads(out.strip())
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+
+        images = _section(data, "Images")
+        containers = _section(data, "Containers")
+        volumes = _section(data, "Volumes", "LocalVolumes", "Local Volumes")
+        cache = _section(data, "BuildCache", "Build Cache")
+
+        held = [] if including_running else [i for i in images if _int(i.get("Containers")) > 0]
+        if held:
+            # Something is still running, so shared layers may survive.
+            # Count only what is provably unique to the doomed images.
+            img_bytes = sum(
+                parse_size(i.get("UniqueSize") or i.get("Size"))
+                for i in images
+                if _int(i.get("Containers")) == 0
+            )
+            self.estimate_exact = False
+        else:
+            # Nothing is held, so the whole (deduplicated) image store goes.
+            img_bytes = next(
+                (u.size for u in self.usage if u.kind == "Images"),
+                sum(parse_size(i.get("UniqueSize") or i.get("Size")) for i in images),
+            )
+            self.estimate_exact = True
+
+        self.estimate = {
+            "Images": img_bytes,
+            "Containers": sum(parse_size(c.get("Size")) for c in containers
+                              if including_running or not _is_running(c)),
+            "Local Volumes": sum(parse_size(v.get("Size")) for v in volumes
+                                 if _int(v.get("Links")) == 0),
+            "Build Cache": sum(parse_size(b.get("Size")) for b in cache),
+        }
+
+    @property
+    def estimated_free(self) -> int:
+        return sum(self.estimate.values())
+
+    @property
+    def total_size(self) -> int:
+        return sum(u.size for u in self.usage)
+
+    def running_containers(self) -> list[str]:
+        if not self.available:
+            return []
+        rc, out, _ = run([self.binary, "ps", "--format", "{{.Names}}"], timeout=30)
+        return [l for l in out.splitlines() if l.strip()] if rc == 0 else []
+
+
+def _section(data: dict, *names: str) -> list:
+    for n in names:
+        v = data.get(n)
+        if isinstance(v, list):
+            return v
+    return []
+
+
+def _int(value) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_running(container: dict) -> bool:
+    blob = f"{container.get('State', '')} {container.get('Status', '')}".lower()
+    return "running" in blob or blob.strip().startswith("up ")
+
+
+def _summarise_probe_error(text: str) -> str:
+    """Turn a wall of connection noise into one useful line."""
+    low = text.lower()
+    if "cannot connect to the docker daemon" in low or "docker daemon is not running" in low:
+        return "daemon not running"
+    if "unable to connect to podman socket" in low or "podman socket" in low:
+        return "no machine running"
+    if not text:
+        return "not responding"
+    return text.splitlines()[-1][:100]
+
+
+def _decode_df(out: str) -> list:
+    """docker emits one JSON object per line; podman emits a JSON array."""
+    text = out.strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+    except json.JSONDecodeError:
+        pass
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return rows
+
+
+_KIND_ALIASES = {
+    "images": "Images",
+    "containers": "Containers",
+    "local volumes": "Local Volumes",
+    "volumes": "Local Volumes",
+    "build cache": "Build Cache",
+}
+
+
+def _row_to_usage(row: dict) -> Usage:
+    def pick(*keys, default=None):
+        for k in keys:
+            if k in row and row[k] not in (None, ""):
+                return row[k]
+        return default
+
+    raw_kind = str(pick("Type", "type", default="Unknown"))
+    kind = _KIND_ALIASES.get(raw_kind.strip().lower(), raw_kind)
+    return Usage(
+        kind=kind,
+        total=int(parse_size(pick("TotalCount", "Total", "total", default=0))),
+        active=int(parse_size(pick("Active", "active", default=0))),
+        size=parse_size(pick("Size", "RawSize", "size", default=0)),
+        reclaimable=parse_size(pick("Reclaimable", "reclaimable", default=0)),
+    )
+
+
+def discover_engines(selector: str) -> list[Engine]:
+    wanted = ["podman", "docker"] if selector == "all" else [selector]
+    engines = []
+    for name in wanted:
+        eng = Engine(name=name, binary=shutil.which(name) or "")
+        eng.probe()
+        engines.append(eng)
+    return engines
+
+
+# ------------------------------------------------------------------ VM disks
+
+@dataclass
+class VMDisk:
+    engine: str
+    path: Path
+    apparent: int
+    actual: int
+
+
+def _stat_disk(engine: str, path: Path) -> VMDisk | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return VMDisk(engine, path, st.st_size, st.st_blocks * 512)
+
+
+def find_vm_disks() -> list[VMDisk]:
+    disks: list[VMDisk] = []
+    home = Path.home()
+
+    docker_data = home / "Library/Containers/com.docker.docker/Data"
+    for pattern in ("vms/*/data/Docker.raw", "vms/*/Docker.raw", "*.raw"):
+        for p in sorted(docker_data.glob(pattern)):
+            d = _stat_disk("docker", p)
+            if d:
+                disks.append(d)
+
+    podman_root = home / ".local/share/containers/podman/machine"
+    if podman_root.is_dir():
+        for p in sorted(podman_root.rglob("*.raw")) + sorted(podman_root.rglob("*.qcow2")):
+            d = _stat_disk("podman", p)
+            if d:
+                disks.append(d)
+
+    seen, unique = set(), []
+    for d in disks:
+        if d.path not in seen:
+            seen.add(d.path)
+            unique.append(d)
+    return unique
+
+
+def podman_machines() -> list[dict]:
+    if not shutil.which("podman"):
+        return []
+    rc, out, _ = run(["podman", "machine", "list", "--format", "json"], timeout=30)
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+# ------------------------------------------------------------------- reports
+
+KIND_ORDER = ["Images", "Containers", "Local Volumes", "Build Cache"]
+
+
+def print_engine_report(eng: Engine) -> None:
+    head = f"{bold(eng.name)}  {dim('(' + eng.detail + ')')}"
+    if not eng.available:
+        print(f"  {head}  {dim('- skipped')}")
+        return
+    print(f"  {head}")
+    if not eng.usage:
+        print(dim("    no usage data reported"))
+        return
+    print(dim(f"    {'TYPE':<16}{'COUNT':>7}{'ACTIVE':>8}{'SIZE':>12}{'FREES':>14}"))
+    ordered = sorted(
+        eng.usage,
+        key=lambda u: KIND_ORDER.index(u.kind) if u.kind in KIND_ORDER else 99,
+    )
+    for u in ordered:
+        frees = eng.estimate.get(u.kind, u.reclaimable)
+        cell = fmt_size(frees)
+        cell = green(f"{cell:>14}") if frees else dim(f"{cell:>14}")
+        print(f"    {u.kind:<16}{u.total:>7}{u.active:>8}{fmt_size(u.size):>12}{cell}")
+    total = eng.estimated_free if eng.estimate else eng.reclaimable
+    print(f"    {bold('a full clean frees'):<25}{bold(fmt_size(total)):>30}")
+    if eng.estimate and not eng.estimate_exact:
+        print(dim("    (conservative - running containers still pin some shared layers;"))
+        print(dim("     --stop-running would free more)"))
+
+
+def print_disk_report(disks: list[VMDisk]) -> None:
+    if not disks:
+        return
+    print()
+    print(bold("VM disk images") + dim("  (sparse: apparent size is a ceiling, not usage)"))
+    for d in disks:
+        slack = d.apparent - d.actual
+        print(f"  {d.engine:<8}{str(d.path).replace(str(Path.home()), '~')}")
+        print(
+            f"    on disk {bold(fmt_size(d.actual))}"
+            f"   apparent {dim(fmt_size(d.apparent))}"
+            f"   unallocated {dim(fmt_size(max(slack, 0)))}"
+        )
+
+
+def _engine_total(eng: Engine) -> int:
+    return eng.estimated_free if eng.estimate else eng.reclaimable
+
+
+def cmd_report(args, engines: list[Engine]) -> int:
+    disks = find_vm_disks()
+    if args.json:
+        payload = {
+            "engines": [
+                {
+                    "name": e.name,
+                    "available": e.available,
+                    "detail": e.detail,
+                    "reclaimable_bytes": e.reclaimable,
+                    "estimated_free_bytes": _engine_total(e),
+                    "estimate_exact": e.estimate_exact,
+                    "estimate_by_type": e.estimate,
+                    "usage": [vars(u) for u in e.usage],
+                }
+                for e in engines
+            ],
+            "orphans": [
+                {"rule": o.rule.id, "engine": o.rule.engine,
+                 "path": str(o.path), "bytes": o.size}
+                for o in find_orphans()
+            ],
+            "vm_disks": [
+                {"engine": d.engine, "path": str(d.path),
+                 "actual_bytes": d.actual, "apparent_bytes": d.apparent}
+                for d in disks
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print()
+    print(bold("Container disk usage"))
+    for eng in engines:
+        print_engine_report(eng)
+    print_disk_report(disks)
+
+    orphan_total = sum(o.size for o in find_orphans())
+    if orphan_total:
+        print()
+        print(bold("Orphaned host data") + dim("  (invisible to `system df`)"))
+        print(f"  {fmt_size(orphan_total)} in engine caches, logs and dead machine dirs")
+        print(dim("  See `docker-cleanup orphans`."))
+
+    total = sum(_engine_total(e) for e in engines if e.available)
+    print()
+    if total:
+        print(f"{bold('Reclaimable across all engines:')} {green(fmt_size(total))}")
+        print(dim("Run `docker-cleanup clean` to preview, then `--yes` to execute."))
+    elif any(e.available for e in engines):
+        print(green("Nothing to reclaim - everything is already clean."))
+    else:
+        print(yellow("No container engine is running."))
+    print()
+    return 0
+
+
+# --------------------------------------------------------------------- clean
+
+@dataclass
+class Step:
+    label: str
+    cmd: list[str]
+
+
+def build_steps(eng: Engine, args) -> list[Step]:
+    b = eng.binary
+    steps: list[Step] = []
+    until = []
+    if args.older_than:
+        until = ["--filter", f"until={args.older_than * 24}h"]
+
+    # Stopping running containers is handled by the caller, before these steps.
+    steps.append(Step("remove stopped containers", [b, "container", "prune", "-f", *until]))
+
+    if args.keep_images:
+        steps.append(Step("remove dangling images", [b, "image", "prune", "-f", *until]))
+    else:
+        steps.append(Step("remove all unused images", [b, "image", "prune", "-a", "-f", *until]))
+
+    if not args.keep_volumes:
+        # --all is needed to reach named volumes, not just anonymous ones.
+        steps.append(Step("remove unused volumes", [b, "volume", "prune", "-a", "-f"]))
+
+    steps.append(Step("remove unused networks", [b, "network", "prune", "-f", *until]))
+
+    if eng.name == "docker" and _has_buildx():
+        steps.append(Step("remove build cache", [b, "buildx", "prune", "-a", "-f", *until]))
+    else:
+        steps.append(Step("remove build cache", [b, "builder", "prune", "-a", "-f", *until]))
+
+    return [s for s in steps if s.cmd]
+
+
+def _has_buildx() -> bool:
+    rc, _, _ = run(["docker", "buildx", "version"], timeout=20)
+    return rc == 0
+
+
+def _stop_all_cmd(eng: Engine) -> list[str]:
+    if eng.name == "podman":
+        return [eng.binary, "stop", "--all"]
+    rc, out, _ = run([eng.binary, "ps", "-q"], timeout=30)
+    ids = [i for i in out.split() if i]
+    return [eng.binary, "stop", *ids] if ids else []
+
+
+def cmd_clean(args, engines: list[Engine]) -> int:
+    live = [e for e in engines if e.available]
+    if not live:
+        print(yellow("No container engine is running - nothing to clean."))
+        return 1
+
+    for e in live:
+        e.load_usage()
+        e.load_estimate(including_running=args.stop_running)
+
+    before_total = sum(_engine_total(e) for e in live)
+    disks_before = {d.path: d.actual for d in find_vm_disks()}
+
+    print()
+    if args.yes:
+        print(bold(red("CLEANING")) + dim("  (this removes data)"))
+    else:
+        print(bold("DRY RUN") + dim("  - nothing will be removed; add --yes to execute"))
+
+    for eng in live:
+        running = eng.running_containers()
+        print()
+        print(f"{bold(eng.name)} {dim('- ' + fmt_size(_engine_total(eng)) + ' to free')}")
+
+        if running:
+            if args.stop_running:
+                print(f"  {yellow('will stop')} {len(running)} running container(s): {', '.join(running)}")
+            else:
+                print(f"  {dim('leaving')} {len(running)} running container(s) untouched: {', '.join(running)}")
+                print(dim("  (their images and volumes are preserved; use --stop-running to include them)"))
+
+        if args.stop_running and running:
+            stop_cmd = _stop_all_cmd(eng)
+            if stop_cmd:
+                _exec_step(Step("stop running containers", stop_cmd), args)
+
+        for step in build_steps(eng, args):
+            _exec_step(step, args)
+
+    orphan_bytes = 0
+    if args.purge_orphans:
+        print()
+        print(f"{bold('orphaned host data')} {dim('- outside engine storage')}")
+        orphan_bytes = purge_orphans(args)
+
+    if not args.yes:
+        print()
+        print(dim("Re-run with --yes to apply."))
+        print()
+        return 0
+
+    # ---- after
+    for e in live:
+        e.load_usage()
+        e.load_estimate(including_running=args.stop_running)
+    after_total = sum(_engine_total(e) for e in live)
+    disks_after = find_vm_disks()
+
+    print()
+    print(bold("Result"))
+    print(f"  removable content: {fmt_size(before_total)} -> {fmt_size(after_total)}")
+    if orphan_bytes:
+        print(f"  orphaned host data freed: {green(fmt_size(orphan_bytes))}")
+    for d in disks_after:
+        was = disks_before.get(d.path)
+        if was is None:
+            continue
+        delta = was - d.actual
+        arrow = green(f"-{fmt_size(delta)}") if delta > 0 else dim("no change yet")
+        print(f"  {d.engine} VM disk on-disk: {fmt_size(was)} -> {fmt_size(d.actual)}  ({arrow})")
+    if disks_after:
+        print(dim("  VM disks are sparse and shrink lazily; run `docker-cleanup reclaim` to force it."))
+    print()
+    return 0
+
+
+def _exec_step(step: Step, args) -> None:
+    printable = " ".join(step.cmd)
+    if not args.yes:
+        print(f"  {dim('would run:')} {printable}")
+        return
+    print(f"  {blue('running:')} {printable}")
+    rc, out, err = run(step.cmd, timeout=args.timeout)
+    if rc != 0:
+        print(f"    {red('failed')}: {(err or out).strip().splitlines()[-1] if (err or out).strip() else rc}")
+        return
+    freed = _parse_reclaimed(out)
+    tail = f" (freed {fmt_size(freed)})" if freed else ""
+    print(f"    {green('ok')}{tail}")
+
+
+_RECLAIM_RE = re.compile(r"reclaimed space:\s*([0-9.]+\s*[a-zA-Z]+)", re.IGNORECASE)
+
+
+def _parse_reclaimed(out: str) -> int:
+    m = _RECLAIM_RE.search(out)
+    return parse_size(m.group(1)) if m else 0
+
+
+# ------------------------------------------------------------------- reclaim
+
+def cmd_reclaim(args, engines: list[Engine]) -> int:
+    disks = find_vm_disks()
+    if not disks:
+        print(yellow("No VM disk image found - nothing to compact."))
+        return 1
+
+    print()
+    print(bold("VM disk compaction"))
+    print_disk_report(disks)
+    print()
+    print(dim(
+        "macOS keeps these as sparse files. Pruning inside the VM frees blocks,\n"
+        "but the host only reclaims them when the VM issues TRIM - which happens\n"
+        "on a clean engine restart."
+    ))
+
+    if not args.yes:
+        print()
+        print(dim("Would restart: " + ", ".join(sorted({d.engine for d in disks}))))
+        print(dim("Re-run with --yes to restart the engine(s) and force compaction."))
+        print()
+        return 0
+
+    before = {d.path: d.actual for d in disks}
+
+    for engine_name in sorted({d.engine for d in disks}):
+        if engine_name == "docker":
+            print(f"  {blue('restarting')} Docker Desktop")
+            rc, out, err = run(["docker", "desktop", "restart"], timeout=args.timeout)
+            if rc != 0:
+                print(f"    {red('failed')}: {(err or out).strip()[:200]}")
+                print(dim("    Restart Docker Desktop by hand to trigger TRIM."))
+            else:
+                print(f"    {green('ok')}")
+        elif engine_name == "podman":
+            for m in podman_machines():
+                name = m.get("Name", "")
+                if not name:
+                    continue
+                print(f"  {blue('cycling')} podman machine {name}")
+                run(["podman", "machine", "stop", name], timeout=args.timeout)
+                rc, out, err = run(["podman", "machine", "start", name], timeout=args.timeout)
+                print(f"    {green('ok') if rc == 0 else red('failed')}")
+
+    print()
+    print(bold("Result"))
+    for d in find_vm_disks():
+        was = before.get(d.path)
+        if was is None:
+            continue
+        delta = was - d.actual
+        arrow = green(f"-{fmt_size(delta)}") if delta > 0 else dim("no change")
+        print(f"  {d.engine}: {fmt_size(was)} -> {fmt_size(d.actual)}  ({arrow})")
+    print()
+    return 0
+
+
+# -------------------------------------------------------------------- doctor
+
+def cmd_doctor(args, engines: list[Engine]) -> int:
+    print()
+    print(bold("Engines"))
+    for e in engines:
+        mark = green("live") if e.available else dim("down")
+        binary = e.binary or "(not installed)"
+        print(f"  {e.name:<8}{mark:<18}{dim(binary)}")
+        print(f"           {dim(e.detail)}")
+
+    machines = podman_machines()
+    print()
+    print(bold("Podman machines"))
+    if machines:
+        for m in machines:
+            state = green("running") if m.get("Running") else dim("stopped")
+            print(f"  {m.get('Name', '?'):<20}{state}")
+    else:
+        print(dim("  none"))
+
+    print()
+    print(bold("Engine data directories"))
+    home = Path.home()
+    candidates = [
+        ("docker", home / "Library/Containers/com.docker.docker/Data"),
+        ("podman", home / ".local/share/containers/podman"),
+        ("podman", home / ".config/containers"),
+    ]
+    for label, path in candidates:
+        if not path.exists():
+            continue
+        size = dir_size(path)
+        note = ""
+        if label == "podman" and not machines and size > 100 * 10**6:
+            note = yellow("  <- no podman machines exist; run `docker-cleanup orphans`")
+        print(f"  {label:<8}{fmt_size(size):>12}  {dim(str(path).replace(str(home), '~'))}{note}")
+
+    print_disk_report(find_vm_disks())
+
+    try:
+        st = os.statvfs("/")
+        free = st.f_bavail * st.f_frsize
+        print()
+        print(f"{bold('Free space on /')}: {fmt_size(free)}")
+    except OSError:
+        pass
+    print()
+    return 0
+
+
+# ------------------------------------------------------------------- orphans
+#
+# Host-side data the engines leave behind: re-downloadable caches, logs, and
+# machine directories for VMs that no longer exist. None of this is visible to
+# `system df`, because it lives outside the engine's own storage.
+#
+# Deleting host paths is the sharpest thing this tool does, so every candidate
+# must come from a rule below AND survive _guard_path(). There is no code path
+# that removes a caller-supplied path.
+
+ORPHAN_ROOTS = (
+    ".local/share/containers/podman",
+    ".config/containers/podman",
+    ".docker/scout",
+    "Library/Containers/com.docker.docker/Data/log",
+)
+
+
+@dataclass
+class OrphanRule:
+    id: str
+    engine: str
+    label: str
+    note: str
+    globs: tuple[str, ...]      # relative to $HOME
+    mode: str = "delete"        # "delete" removes matches; "empty" keeps the dir
+    needs_no_machines: bool = False
+    is_log: bool = False
+
+
+ORPHAN_RULES: tuple[OrphanRule, ...] = (
+    OrphanRule(
+        id="podman-machine-cache",
+        engine="podman",
+        label="podman VM base image cache",
+        note="compressed VM images; podman re-downloads on `machine init`",
+        globs=(".local/share/containers/podman/machine/*/cache/*",),
+    ),
+    OrphanRule(
+        id="podman-dead-machine-data",
+        engine="podman",
+        label="podman machine data with no machine",
+        note="only offered when `podman machine list` is empty",
+        globs=(
+            ".local/share/containers/podman/machine/applehv",
+            ".local/share/containers/podman/machine/libkrun",
+            ".config/containers/podman/machine/applehv",
+            ".config/containers/podman/machine/libkrun",
+        ),
+        needs_no_machines=True,
+    ),
+    OrphanRule(
+        id="docker-scout-sbom",
+        engine="docker",
+        label="Docker Scout SBOM cache",
+        note="vulnerability-scan cache; rebuilt on demand",
+        globs=(".docker/scout/sbom",),
+    ),
+    OrphanRule(
+        id="docker-desktop-logs",
+        engine="docker",
+        label="Docker Desktop logs",
+        note="host and VM logs; Docker recreates them",
+        globs=(
+            "Library/Containers/com.docker.docker/Data/log/host",
+            "Library/Containers/com.docker.docker/Data/log/vm",
+        ),
+        mode="empty",
+        is_log=True,
+    ),
+)
+
+
+PREVIEW_LIMIT = 6
+
+
+@dataclass
+class Orphan:
+    rule: OrphanRule
+    path: Path
+    size: int
+
+
+def _guard_path(path: Path) -> bool:
+    """Refuse anything that is not demonstrably engine-managed junk."""
+    home = Path.home()
+    try:
+        resolved = Path(os.path.realpath(path))
+    except OSError:
+        return False
+    if path.is_symlink():
+        return False
+    if resolved == home or home not in resolved.parents:
+        return False
+    try:
+        rel = resolved.relative_to(home)
+    except ValueError:
+        return False
+    if len(rel.parts) < 3:                      # never ~/foo or ~/foo/bar
+        return False
+    return any(str(rel).startswith(root) for root in ORPHAN_ROOTS)
+
+
+def find_orphans(include_logs: bool = True) -> list[Orphan]:
+    home = Path.home()
+    machines = podman_machines()
+    found: list[Orphan] = []
+
+    for rule in ORPHAN_RULES:
+        if rule.is_log and not include_logs:
+            continue
+        if rule.needs_no_machines and machines:
+            continue
+        for pattern in rule.globs:
+            for match in sorted(home.glob(pattern)):
+                if not _guard_path(match):
+                    continue
+                if rule.mode == "empty":
+                    for child in sorted(match.iterdir()) if match.is_dir() else []:
+                        if _guard_path(child):
+                            found.append(Orphan(rule, child, _measure(child)))
+                else:
+                    found.append(Orphan(rule, match, _measure(match)))
+
+    return _dedupe(found)
+
+
+def _dedupe(orphans: list[Orphan]) -> list[Orphan]:
+    """Drop entries nested inside another entry.
+
+    The podman rules overlap on purpose - the VM image cache lives inside the
+    machine directory - so without this the totals double-count.
+    """
+    kept: list[Orphan] = []
+    for o in sorted(orphans, key=lambda x: len(x.path.parts)):
+        if any(k.path == o.path or k.path in o.path.parents for k in kept):
+            continue
+        kept.append(o)
+    return kept
+
+
+def _measure(path: Path) -> int:
+    if path.is_dir():
+        return dir_size(path)
+    try:
+        return path.lstat().st_blocks * 512
+    except OSError:
+        return 0
+
+
+def _remove(path: Path) -> tuple[bool, str]:
+    if not _guard_path(path):
+        return False, "failed safety check"
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        return True, ""
+    except OSError as exc:
+        return False, str(exc)
+
+
+def purge_orphans(args, indent: str = "  ") -> int:
+    """Report (and with --yes, delete) orphaned host-side data. Returns bytes freed."""
+    orphans = find_orphans(include_logs=not args.keep_logs)
+    if not orphans:
+        print(f"{indent}{dim('no orphaned host data found')}")
+        return 0
+
+    by_rule: dict[str, list[Orphan]] = {}
+    for o in orphans:
+        by_rule.setdefault(o.rule.id, []).append(o)
+
+    freed = 0
+    for rule_id, items in by_rule.items():
+        rule = items[0].rule
+        subtotal = sum(i.size for i in items)
+        print(f"{indent}{bold(rule.label)} {dim('- ' + fmt_size(subtotal))}")
+        print(f"{indent}  {dim(rule.note)}")
+        limit = len(items) if args.verbose else PREVIEW_LIMIT
+        failures = 0
+        for n, o in enumerate(items):
+            shown = str(o.path).replace(str(Path.home()), "~")
+            if not args.yes:
+                if n < limit:
+                    print(f"{indent}  {dim('would remove:')} {shown} {dim('(' + fmt_size(o.size) + ')')}")
+                continue
+            ok, err = _remove(o.path)
+            if ok:
+                freed += o.size
+                if n < limit:
+                    print(f"{indent}  {green('removed:')} {shown} {dim('(' + fmt_size(o.size) + ')')}")
+            else:
+                failures += 1
+                print(f"{indent}  {red('failed:')} {shown} - {err}")
+        hidden = len(items) - limit
+        if hidden > 0:
+            verb = "removed" if args.yes else "listed"
+            print(f"{indent}  {dim(f'... and {hidden} more not {verb} (-v to show all)')}")
+        if failures:
+            print(f"{indent}  {yellow(f'{failures} item(s) could not be removed')}")
+
+    total = sum(o.size for o in orphans)
+    print()
+    if args.yes:
+        print(f"{indent}{bold('freed from host directories:')} {green(fmt_size(freed))}")
+    else:
+        print(f"{indent}{bold('would free:')} {green(fmt_size(total))}")
+    return freed if args.yes else total
+
+
+def cmd_orphans(args, engines: list[Engine]) -> int:
+    print()
+    if args.yes:
+        print(bold(red("PURGING ORPHANED HOST DATA")))
+    else:
+        print(bold("Orphaned host data") + dim("  - dry run; add --yes to remove"))
+    print(dim("These live outside the engine's storage, so `system df` never shows them."))
+    print()
+    purge_orphans(args)
+    if not args.yes:
+        print(dim("Re-run with --yes to remove."))
+    print()
+    return 0
+
+
+# ---------------------------------------------------------------------- main
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="docker-cleanup",
+        description="Reclaim disk space from Docker Desktop and Podman.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  docker-cleanup                 show what is using space\n"
+            "  docker-cleanup clean           preview a full purge (dry run)\n"
+            "  docker-cleanup clean --yes     purge containers, images, volumes, cache\n"
+            "  docker-cleanup clean --yes --stop-running --older-than 14\n"
+            "  docker-cleanup clean --yes --purge-orphans\n"
+            "  docker-cleanup orphans         host-side caches and dead machine data\n"
+            "  docker-cleanup reclaim --yes   restart engines to shrink the VM disk\n"
+            "  docker-cleanup doctor          where the space actually lives\n"
+        ),
+    )
+    p.add_argument("--version", action="version", version=f"docker-cleanup {VERSION}")
+    p.add_argument("--engine", choices=["docker", "podman", "all"], default="all",
+                   help="which engine(s) to act on (default: all detected)")
+    p.add_argument("--json", action="store_true", help="machine-readable report output")
+    p.add_argument("--timeout", type=int, default=600, help="per-command timeout in seconds")
+
+    sub = p.add_subparsers(dest="command")
+    sub.add_parser("report", help="show disk usage and reclaimable space (default)")
+
+    c = sub.add_parser("clean", help="remove containers, images, volumes and build cache")
+    c.add_argument("-y", "--yes", action="store_true", help="actually remove (default is dry run)")
+    c.add_argument("--keep-volumes", action="store_true", help="do not touch volumes")
+    c.add_argument("--keep-images", action="store_true", help="only remove dangling images")
+    c.add_argument("--stop-running", action="store_true",
+                   help="stop running containers first so their images/volumes are also freed")
+    c.add_argument("--older-than", type=int, metavar="DAYS",
+                   help="only remove items untouched for DAYS days")
+    c.add_argument("--purge-orphans", action="store_true",
+                   help="also remove orphaned host-side caches, logs and dead machine data")
+    c.add_argument("--keep-logs", action="store_true",
+                   help="with --purge-orphans, leave Docker Desktop logs alone")
+    c.add_argument("-v", "--verbose", action="store_true",
+                   help="list every orphaned path, not a preview")
+
+    r = sub.add_parser("reclaim", help="force the VM disk image to shrink on the host")
+    r.add_argument("-y", "--yes", action="store_true", help="restart engines to trigger TRIM")
+
+    o = sub.add_parser("orphans",
+                       help="remove host-side caches, logs and data from deleted machines")
+    o.add_argument("-y", "--yes", action="store_true", help="actually remove (default is dry run)")
+    o.add_argument("--keep-logs", action="store_true", help="leave Docker Desktop logs alone")
+    o.add_argument("-v", "--verbose", action="store_true", help="list every path, not a preview")
+
+    sub.add_parser("doctor", help="show engine status and where space is held")
+    return p
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    command = args.command or "report"
+
+    for attr, default in (("yes", False), ("keep_volumes", False), ("keep_images", False),
+                          ("stop_running", False), ("older_than", None),
+                          ("purge_orphans", False), ("keep_logs", False),
+                          ("verbose", False)):
+        if not hasattr(args, attr):
+            setattr(args, attr, default)
+
+    engines = discover_engines(args.engine)
+    if command in ("report", "clean"):
+        for e in engines:
+            e.load_usage()
+            e.load_estimate()
+
+    return {
+        "report": cmd_report,
+        "clean": cmd_clean,
+        "reclaim": cmd_reclaim,
+        "orphans": cmd_orphans,
+        "doctor": cmd_doctor,
+    }[command](args, engines)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\naborted")
+        sys.exit(130)
